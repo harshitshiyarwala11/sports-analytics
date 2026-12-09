@@ -143,8 +143,7 @@ def main():
     parser.add_argument("--teams", nargs="+",
                         default=["Mercedes", "Red Bull Racing", "Ferrari", "McLaren"])
     args = parser.parse_args()
-    sessions = [s for s in fetch("sessions", year=args.year, session_name="Race")
-                if pd.Timestamp(s["date_end"]) < pd.Timestamp.now(tz="UTC")]
+    sessions = pw.held_races(args.year)
     frames = [pw.race_stints(s).assign(session_key=s["session_key"]) for s in sessions]
     # The window comes from the whole field, then we keep the chosen teams.
     st = pw.add_windows(pd.concat([f for f in frames if not f.empty], ignore_index=True))

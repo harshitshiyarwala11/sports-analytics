@@ -35,6 +35,17 @@ GRIDLINE = "#2A3854"
 plt.rcParams["font.family"] = "Liberation Sans"
 
 
+def held_races(year):
+    """Race sessions that have finished and actually ran.
+
+    OpenF1 also lists races that were cancelled (e.g. 2026 Bahrain and Saudi Arabia in
+    April), which have no laps or results; those are skipped so race counts are right.
+    """
+    return [s for s in fetch("sessions", year=year, session_name="Race")
+            if pd.Timestamp(s["date_end"]) < pd.Timestamp.now(tz="UTC")
+            and fetch("session_result", session_key=s["session_key"])]
+
+
 def red_flag_laps(session_key):
     rc = pd.DataFrame(fetch("race_control", session_key=session_key))
     if rc.empty:
@@ -202,8 +213,7 @@ def main():
     parser.add_argument("--year", type=int, required=True)
     parser.add_argument("--driver", default="ANT", help="driver to detail and highlight")
     args = parser.parse_args()
-    sessions = [s for s in fetch("sessions", year=args.year, session_name="Race")
-                if pd.Timestamp(s["date_end"]) < pd.Timestamp.now(tz="UTC")]
+    sessions = held_races(args.year)
     st = add_windows(pd.concat([race_stints(s) for s in sessions], ignore_index=True))
     pd.set_option("display.width", 220)
     print(f"{len(sessions)} races, {len(st)} completed dry stints with a window")

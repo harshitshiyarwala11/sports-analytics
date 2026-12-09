@@ -236,8 +236,7 @@ def main():
     parser.add_argument("--year", type=int, required=True)
     parser.add_argument("--driver", default="ANT", help="driver to highlight")
     args = parser.parse_args()
-    sessions = [s for s in fetch("sessions", year=args.year, session_name="Race")
-                if pd.Timestamp(s["date_end"]) < pd.Timestamp.now(tz="UTC")]
+    sessions = pw.held_races(args.year)
     frames = []
     for s in sessions:
         st = pw.race_stints(s)
