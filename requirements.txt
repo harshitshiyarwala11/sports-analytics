@@ -3,3 +3,4 @@ matplotlib
 fastf1
 requests
 openpyxl
+faster-whisper  # optional: transcribes voiceovers for f1/video_long_stints.py

@@ -9,16 +9,21 @@ comes from long_stint_correlation.py.
     python f1/video_long_stints.py --year 2026
     python f1/video_long_stints.py --year 2026 --voice my_recording.m4a
 
-With --voice, a recording of the script (one take, a pause of about 1-2 s between
-scenes) is split at its pauses into the scenes, the video is re-timed so each scene
-lasts as long as it is spoken, captions follow the speech, and the cleaned-up voice
-(rumble filter, light noise reduction, loudness evened to -16 LUFS) is added.
+With --voice, a recording of the script (one take) is transcribed with Whisper
+(faster-whisper, word timestamps) when available: the transcript is matched to the
+script to find where each scene starts, and the captions show the words actually
+spoken, timed word by word (--fix corrects misheard words, e.g. --fix "by track=buys
+track"). Without Whisper it falls back to splitting at the longest pauses (pause 1-2 s
+between scenes). The cleaned-up voice (rumble filter, light noise reduction, loudness
+evened to -16 LUFS) is then added.
 
 Outputs in f1/output/video_long_stints/: the MP4, voiceover_script.txt (timed) and
 captions.srt.
 """
 
 import argparse
+import difflib
+import json
 import re
 import subprocess
 import sys
@@ -365,6 +370,119 @@ def voice_captions(scenes, segs, max_words=6):
     return out
 
 
+def transcribe(path, out_json, model="small.en"):
+    """Word timestamps from faster-whisper (downloads the model on first use)."""
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        return None
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", "16000",
+                          "-f", "s16le", "-"], capture_output=True, check=True).stdout
+    audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    prompt = ("Formula 1 data analysis. Stint, stints, tyres, pit window, chequered flag, "
+              "correlation.")
+    segs, _ = WhisperModel(model, device="cpu", compute_type="int8").transcribe(
+        audio, word_timestamps=True, beam_size=5, initial_prompt=prompt)
+    words = [{"w": w.word.strip(), "s": w.start, "e": w.end} for seg in segs for w in seg.words]
+    out_json.write_text(json.dumps(words, indent=1))
+    return words
+
+
+def _norm(w):
+    return re.sub(r"[^a-z0-9.]", "", w.lower()).strip(".")
+
+
+def apply_fixes(words, fixes):
+    """Replace misheard word sequences; new words share the old words' time span."""
+    for old, new in fixes:
+        o, n = old.split(), new.split()
+        i = 0
+        while i <= len(words) - len(o):
+            if [_norm(x["w"]) for x in words[i:i + len(o)]] == [_norm(x) for x in o]:
+                a, b = words[i]["s"], words[i + len(o) - 1]["e"]
+                tail = re.sub(r"^.*?([.,?!:;]*)$", r"\1", words[i + len(o) - 1]["w"])
+                step = (b - a) / len(n)
+                repl = [{"w": t, "s": a + k * step, "e": a + (k + 1) * step}
+                        for k, t in enumerate(n)]
+                repl[-1]["w"] += tail
+                words[i:i + len(o)] = repl
+                i += len(n)
+            else:
+                i += 1
+    return words
+
+
+def transcript_scenes(script, words, audio_len):
+    """Scene times and captions from a transcript matched to the script."""
+    s_tokens, s_scene = [], []
+    for k, (_, _, line) in enumerate(script):
+        for w in line.split():
+            s_tokens.append(_norm(w))
+            s_scene.append(k)
+    t_tokens = [_norm(x["w"]) for x in words]
+    matcher = difflib.SequenceMatcher(None, s_tokens, t_tokens, autojunk=False)
+    first = {}  # scene -> transcript indices of matched words
+    for blk in matcher.get_matching_blocks():
+        for d in range(blk.size):
+            first.setdefault(s_scene[blk.a + d], []).append(blk.b + d)
+    if len(first) < len(script):
+        return None
+    starts = [0]
+    for k in range(1, len(script)):
+        lo, hi = max(first[k - 1]), min(first[k])
+        if hi <= lo:
+            return None
+        # The scene break is the longest silence between the two scenes' matched words.
+        j = max(range(lo, hi), key=lambda i: words[i + 1]["s"] - words[i]["e"])
+        starts.append(j + 1)
+    starts.append(len(words))
+    bounds = [0.0] + [(words[starts[k] - 1]["e"] + words[starts[k]]["s"]) / 2
+                      for k in range(1, len(script))] + [max(audio_len, words[-1]["e"]) + TAIL]
+    scenes = [(fn, bounds[k], bounds[k + 1] - bounds[k], line)
+              for k, (fn, _, line) in enumerate(script)]
+    captions = []
+    for k in range(len(script)):
+        chunks = phrase_chunks(words[starts[k]:starts[k + 1]])
+        for i, chunk in enumerate(chunks):
+            end = chunks[i + 1][0]["s"] if i + 1 < len(chunks) else chunk[-1]["e"] + 0.3
+            captions.append((chunk[0]["s"], min(end, bounds[k + 1]), join_words(chunk)))
+    return scenes, bounds[-1], captions
+
+
+def join_words(ws):
+    """Join transcript words; pieces Whisper splits off ('.43', ',') attach to the last."""
+    out = ""
+    for x in ws:
+        w = x["w"]
+        out += w if (out and re.match(r"^[.,?!:;%]", w)) or not out else " " + w
+    return out
+
+
+def phrase_chunks(ws, max_words=6):
+    """Caption chunks that break at sentence ends (and commas once long enough)."""
+    chunks, cur = [], []
+    for i, x in enumerate(ws):
+        cur.append(x)
+        nxt = ws[i + 1]["w"] if i + 1 < len(ws) else ""
+        if re.match(r"^[.,?!]", nxt):   # a split-off piece follows: keep it with this word
+            continue
+        n = len(cur)
+        ahead = [w["w"] for w in ws[i + 1:i + 3]]
+        ends_soon = any(re.search(r"[.?!]$", w) for w in ahead)
+        if n >= max_words and ends_soon and n < max_words + 2:
+            continue  # stretch a little rather than strand a sentence's last words
+        if (n >= max_words or (n >= 2 and re.search(r"[.?!]$", x["w"]))
+                or (n >= 4 and x["w"].endswith(","))):
+            chunks.append(cur)
+            cur = []
+    if cur:
+        if chunks and len(cur) == 1 and len(chunks[-1]) < 8:
+            chunks[-1].extend(cur)
+        else:
+            chunks.append(cur)
+    return chunks
+
+
 def add_voice(video, voice, out):
     """Clean the voice (rumble filter, light denoise, loudness -16 LUFS) and mux it."""
     subprocess.run(
@@ -381,6 +499,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--year", type=int, required=True)
     parser.add_argument("--voice", help="your recording of voiceover_script.txt (any audio format)")
+    parser.add_argument("--transcript", help="reuse a saved transcript_words.json instead of "
+                        "transcribing the recording again")
+    parser.add_argument("--fix", action="append", default=[], metavar="HEARD=MEANT",
+                        help='correct a misheard phrase in the captions, e.g. "by track=buys track"')
     args = parser.parse_args()
     sys.argv = [sys.argv[0], "--year", str(args.year)]
     df, res = lsc.main()
@@ -395,19 +517,34 @@ def main():
     script = build_script(ctx)
     scenes, total = timeline(script)
     captions = [c for _, s, d, line in scenes for c in caption_chunks(line, s, d)]
+    out = HERE / "output" / "video_long_stints"
+    out.mkdir(parents=True, exist_ok=True)
     if args.voice:
-        segs, audio_len = speech_segments(args.voice, len(script))
-        if segs is None:
-            raise SystemExit(
-                f"Couldn't find {len(script) - 1} pauses in the recording. Re-record with a "
-                "pause of about 1-2 seconds between scenes (see voiceover_script.txt).")
-        scenes, total = voice_timeline(script, segs, audio_len)
-        captions = voice_captions(scenes, segs)
+        audio_len = audio_duration(args.voice)
+        if args.transcript:
+            words = json.loads(open(args.transcript).read())
+        else:
+            words = transcribe(args.voice, out / "transcript_words.json")
+        timed = None
+        if words:
+            fixes = [tuple(f.split("=", 1)) for f in args.fix]
+            words = apply_fixes(words, fixes)
+            timed = transcript_scenes(script, words, audio_len)
+        if timed:
+            scenes, total, captions = timed
+            print("Captions from the transcript:", " ".join(x["w"] for x in words))
+        else:
+            print("No usable transcript: splitting the recording at its longest pauses.")
+            segs, audio_len = speech_segments(args.voice, len(script))
+            if segs is None:
+                raise SystemExit(
+                    f"Couldn't find {len(script) - 1} pauses in the recording. Re-record with "
+                    "a pause of about 1-2 seconds between scenes (see voiceover_script.txt).")
+            scenes, total = voice_timeline(script, segs, audio_len)
+            captions = voice_captions(scenes, segs)
         print("Scenes timed to your voice:",
               ", ".join(f"{d:.1f}s" for _, _, d, _ in scenes))
 
-    out = HERE / "output" / "video_long_stints"
-    out.mkdir(parents=True, exist_ok=True)
     mp4 = out / f"long_stints_{args.year}{'_silent_timed' if args.voice else ''}.mp4"
     if not args.voice:  # with a voice, keep the script the recording was made from
         with open(out / "voiceover_script.txt", "w") as f:
