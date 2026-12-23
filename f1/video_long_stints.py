@@ -319,7 +319,7 @@ def speech_segments(path, n_scenes, noise_db=-35, min_gap=0.7):
     """
     dur = audio_duration(path)
     log = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(path), "-af",
-                          f"silencedetect=noise={noise_db}dB:d={min_gap}", "-f", "null", "-"],
+                          f"silencedetect=noise={noise_db}dB:d=0.25", "-f", "null", "-"],
                          capture_output=True, text=True).stderr
     starts = [float(x) for x in re.findall(r"silence_start: ([\d.]+)", log)]
     ends = [float(x) for x in re.findall(r"silence_end: ([\d.]+)", log)]
@@ -328,7 +328,9 @@ def speech_segments(path, n_scenes, noise_db=-35, min_gap=0.7):
     gaps = list(zip(starts, ends))
     lead = gaps[0][1] if gaps and gaps[0][0] <= 0.05 else 0.0     # silence before speech
     trail = gaps[-1][0] if gaps and gaps[-1][1] >= dur - 0.05 else dur
-    inner = [g for g in gaps if g[0] > 0.05 and g[1] < dur - 0.05]
+    # Short silences mark where speech starts and ends; only pauses of min_gap or
+    # more can be scene breaks.
+    inner = [g for g in gaps if g[0] > 0.05 and g[1] < dur - 0.05 and g[1] - g[0] >= min_gap]
     if len(inner) < n_scenes - 1:
         return None, dur
     cuts = sorted(sorted(inner, key=lambda g: g[1] - g[0], reverse=True)[:n_scenes - 1])
