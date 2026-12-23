@@ -7,12 +7,19 @@ the video. No stock footage, logos or AI-generated imagery: every number on scre
 comes from long_stint_correlation.py.
 
     python f1/video_long_stints.py --year 2026
+    python f1/video_long_stints.py --year 2026 --voice my_recording.m4a
+
+With --voice, a recording of the script (one take, a pause of about 1-2 s between
+scenes) is split at its pauses into the scenes, the video is re-timed so each scene
+lasts as long as it is spoken, captions follow the speech, and the cleaned-up voice
+(rumble filter, light noise reduction, loudness evened to -16 LUFS) is added.
 
 Outputs in f1/output/video_long_stints/: the MP4, voiceover_script.txt (timed) and
 captions.srt.
 """
 
 import argparse
+import re
 import subprocess
 import sys
 
@@ -295,10 +302,83 @@ def srt_time(s):
     return f"{int(h):02d}:{int(m):02d}:{int(sec):02d},{int((sec % 1) * 1000):03d}"
 
 
+# ------------------------------------------------------------------ voice
+TAIL = 1.0        # seconds of video after the last word
+
+
+def audio_duration(path):
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                          "-of", "csv=p=0", str(path)], capture_output=True, text=True)
+    return float(out.stdout.strip())
+
+
+def speech_segments(path, n_scenes, noise_db=-35, min_gap=0.7):
+    """Split a recording into n_scenes speech segments at its longest pauses.
+
+    Returns [(speech_start, speech_end), ...] or None when there are too few pauses.
+    """
+    dur = audio_duration(path)
+    log = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(path), "-af",
+                          f"silencedetect=noise={noise_db}dB:d={min_gap}", "-f", "null", "-"],
+                         capture_output=True, text=True).stderr
+    starts = [float(x) for x in re.findall(r"silence_start: ([\d.]+)", log)]
+    ends = [float(x) for x in re.findall(r"silence_end: ([\d.]+)", log)]
+    if len(ends) < len(starts):
+        ends.append(dur)
+    gaps = list(zip(starts, ends))
+    lead = gaps[0][1] if gaps and gaps[0][0] <= 0.05 else 0.0     # silence before speech
+    trail = gaps[-1][0] if gaps and gaps[-1][1] >= dur - 0.05 else dur
+    inner = [g for g in gaps if g[0] > 0.05 and g[1] < dur - 0.05]
+    if len(inner) < n_scenes - 1:
+        return None, dur
+    cuts = sorted(sorted(inner, key=lambda g: g[1] - g[0], reverse=True)[:n_scenes - 1])
+    segs, s0 = [], lead
+    for a, b in cuts:
+        segs.append((s0, a))
+        s0 = b
+    segs.append((s0, trail))
+    return segs, dur
+
+
+def voice_timeline(script, segs, total_audio):
+    """Scenes timed to the speech: each scene ends halfway through the pause after it."""
+    bounds = [0.0] + [(segs[i][1] + segs[i + 1][0]) / 2 for i in range(len(segs) - 1)]
+    bounds.append(max(total_audio, segs[-1][1]) + TAIL)
+    scenes = [(fn, bounds[i], bounds[i + 1] - bounds[i], line)
+              for i, (fn, _, line) in enumerate(script)]
+    return scenes, bounds[-1]
+
+
+def voice_captions(scenes, segs, max_words=6):
+    """Caption chunks spread over each scene's actual speech, in proportion to words."""
+    out = []
+    for (_, _, _, line), (a, b) in zip(scenes, segs):
+        words = line.split()
+        chunks = [words[i:i + max_words] for i in range(0, len(words), max_words)]
+        per_word = (b - a) / max(len(words), 1)
+        t = a
+        for c in chunks:
+            out.append((t, t + len(c) * per_word, " ".join(c)))
+            t += len(c) * per_word
+    return out
+
+
+def add_voice(video, voice, out):
+    """Clean the voice (rumble filter, light denoise, loudness -16 LUFS) and mux it."""
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-i", str(video), "-i", str(voice),
+         "-filter_complex",
+         "[1:a]highpass=f=80,afftdn=nf=-25,loudnorm=I=-16:TP=-1.5:LRA=11,apad[a]",
+         "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+         "-ar", "48000", "-shortest", "-movflags", "+faststart", str(out)],
+        check=True)
+
+
 # ------------------------------------------------------------------ main
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--year", type=int, required=True)
+    parser.add_argument("--voice", help="your recording of voiceover_script.txt (any audio format)")
     args = parser.parse_args()
     sys.argv = [sys.argv[0], "--year", str(args.year)]
     df, res = lsc.main()
@@ -310,16 +390,30 @@ def main():
         "r_finish": main_res.loc["Start of stint -> race finish"],
         "example": window_example(args.year),
     }
-    scenes, total = timeline(build_script(ctx))
+    script = build_script(ctx)
+    scenes, total = timeline(script)
     captions = [c for _, s, d, line in scenes for c in caption_chunks(line, s, d)]
+    if args.voice:
+        segs, audio_len = speech_segments(args.voice, len(script))
+        if segs is None:
+            raise SystemExit(
+                f"Couldn't find {len(script) - 1} pauses in the recording. Re-record with a "
+                "pause of about 1-2 seconds between scenes (see voiceover_script.txt).")
+        scenes, total = voice_timeline(script, segs, audio_len)
+        captions = voice_captions(scenes, segs)
+        print("Scenes timed to your voice:",
+              ", ".join(f"{d:.1f}s" for _, _, d, _ in scenes))
 
     out = HERE / "output" / "video_long_stints"
     out.mkdir(parents=True, exist_ok=True)
-    mp4 = out / f"long_stints_{args.year}.mp4"
-    with open(out / "voiceover_script.txt", "w") as f:
-        f.write(f"Voiceover script · total {total:.0f}s · about {WORDS_PER_S} words/second\n\n")
-        for i, (_, s, d, line) in enumerate(scenes, start=1):
-            f.write(f"[{s:4.1f}s - {s + d:4.1f}s] Scene {i}\n{line}\n\n")
+    mp4 = out / f"long_stints_{args.year}{'_silent_timed' if args.voice else ''}.mp4"
+    if not args.voice:  # with a voice, keep the script the recording was made from
+        with open(out / "voiceover_script.txt", "w") as f:
+            f.write(f"Voiceover script · total {total:.0f}s · about {WORDS_PER_S} "
+                    "words/second\n\nRecord it in one take and pause for 1-2 seconds "
+                    "between scenes.\n\n")
+            for i, (_, s, d, line) in enumerate(scenes, start=1):
+                f.write(f"[{s:4.1f}s - {s + d:4.1f}s] Scene {i}\n{line}\n\n")
     with open(out / "captions.srt", "w") as f:
         for i, (a, b, c) in enumerate(captions, start=1):
             f.write(f"{i}\n{srt_time(a)} --> {srt_time(b)}\n{c}\n\n")
@@ -354,7 +448,13 @@ def main():
     enc.stdin.close()
     enc.wait()
     plt.close(fig)
-    print(f"Saved {mp4} ({total:.1f}s), voiceover_script.txt and captions.srt")
+    if args.voice:
+        final = out / f"long_stints_{args.year}_voice.mp4"
+        add_voice(mp4, args.voice, final)
+        mp4.unlink()
+        print(f"Saved {final} ({total:.1f}s) and captions.srt")
+    else:
+        print(f"Saved {mp4} ({total:.1f}s), voiceover_script.txt and captions.srt")
 
 
 if __name__ == "__main__":
